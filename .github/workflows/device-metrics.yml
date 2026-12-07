@@ -18,11 +18,6 @@ on:
         type: boolean
         required: true
         default: true
-      build:
-        description: "Build from source (false = use alpine as test payload)"
-        type: boolean
-        required: true
-        default: true
       image_tag:
         description: "Optional Docker image tag"
         required: false
@@ -30,6 +25,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 jobs:
   build:
@@ -37,14 +33,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       SOURCE_DIR: source
-      REGISTRY_NAMESPACE: chicony
       IMAGE_NAME: device-metrics
-      # chicony-jump 的 tailnet 主机名（tailscale status 里看到的名字）
-      JUMP_HOST: chicony-jump
-      # chicony-jump 上用于 docker load/push 的登录用户，按需修改
-      JUMP_SSH_USER: admin
-      # 内网镜像仓库地址（从 chicony-jump 内网可达）
-      INTERNAL_REGISTRY: 10.0.0.51:5000
     steps:
       - name: Configure source repository auth
         shell: bash
@@ -110,11 +99,12 @@ jobs:
           echo "Cloning branch: $CHECKOUT_BRANCH"
           git clone --depth 1 --branch "$CHECKOUT_BRANCH" "$clone_url" "$SOURCE_DIR"
 
-      - name: Build Docker image
-        if: ${{ inputs.deploy == true && inputs.build == true }}
+      - name: Build and push Docker image to ghcr
+        if: ${{ inputs.deploy == true }}
         shell: bash
         env:
           INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -141,56 +131,20 @@ jobs:
           if [ -z "$image_tag" ]; then
             image_tag="$source_sha"
           fi
-          echo "IMAGE_TAG=$image_tag" >> "$GITHUB_ENV"
-          echo "SOURCE_SHA=$source_sha" >> "$GITHUB_ENV"
 
-          local_image="$IMAGE_NAME:$image_tag"
-          echo "Building local image: $local_image"
+          image="ghcr.io/${{ github.repository_owner }}/$IMAGE_NAME:$image_tag"
+          echo "Docker image: $image"
           echo "Source commit: $source_sha"
 
-          docker build --platform linux/amd64 -t "$local_image" .
-
-      - name: Setup Tailscale
-        if: ${{ inputs.deploy == true }}
-        uses: tailscale/github-action@v3
-        with:
-          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: tag:ci
-
-      - name: Transfer image to chicony-jump and push to internal registry
-        if: ${{ inputs.deploy == true }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          image_tag="${IMAGE_TAG:-}"
-          if [ "${{ inputs.build }}" != "true" ]; then
-            # 跳过源码构建的联调模式：用 alpine 作为测试负载走通整条传输链路
-            image_tag="tailscale-test"
-            docker pull alpine:latest
-            docker tag alpine:latest "$IMAGE_NAME:$image_tag"
-          fi
-
-          local_image="$IMAGE_NAME:$image_tag"
-          internal_image="$INTERNAL_REGISTRY/$REGISTRY_NAMESPACE/$IMAGE_NAME:$image_tag"
-          echo "Streaming $local_image -> $JUMP_HOST -> $internal_image"
-
-          # docker save 输出未压缩 tar，经 gzip 压缩后走 Tailscale SSH 流式传输，
-          # jump 上 zcat 解包直接喂给 docker load，两端都不落中间文件。
-          # load 成功后重新打 tag 并推送到内网 registry（jump 内网直连，速度快）。
-          docker save "$local_image" | gzip -1 | tailscale ssh "$JUMP_SSH_USER@$JUMP_HOST" \
-            "set -e; zcat | docker load \
-              && docker tag '$local_image' '$internal_image' \
-              && docker push '$internal_image'"
-
-          echo "Pushed to internal registry: $internal_image"
+          docker build --platform linux/amd64 -t "$image" .
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+          docker push "$image"
 
           {
             echo "### device-metrics Docker image"
             echo ""
             echo "- Branch: \`${{ inputs.branch }}\`"
-            echo "- Image: \`$internal_image\`"
+            echo "- Image: \`$image\`"
             echo "- Tag: \`$image_tag\`"
-            echo "- Source commit: \`${SOURCE_SHA:-test-mode}\`"
+            echo "- Source commit: \`$source_sha\`"
           } >> "$GITHUB_STEP_SUMMARY"

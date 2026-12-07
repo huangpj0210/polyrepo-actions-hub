@@ -18,6 +18,11 @@ on:
         type: boolean
         required: true
         default: true
+      build:
+        description: "Build from source (false = use alpine as test payload)"
+        type: boolean
+        required: true
+        default: true
       image_tag:
         description: "Optional Docker image tag"
         required: false
@@ -37,7 +42,7 @@ jobs:
       # chicony-jump 的 tailnet 主机名（tailscale status 里看到的名字）
       JUMP_HOST: chicony-jump
       # chicony-jump 上用于 docker load/push 的登录用户，按需修改
-      JUMP_SSH_USER: root
+      JUMP_SSH_USER: admin
       # 内网镜像仓库地址（从 chicony-jump 内网可达）
       INTERNAL_REGISTRY: 10.0.0.51:5000
     steps:
@@ -106,7 +111,7 @@ jobs:
           git clone --depth 1 --branch "$CHECKOUT_BRANCH" "$clone_url" "$SOURCE_DIR"
 
       - name: Build Docker image
-        if: ${{ inputs.deploy == true }}
+        if: ${{ inputs.deploy == true && inputs.build == true }}
         shell: bash
         env:
           INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
@@ -159,8 +164,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          local_image="$IMAGE_NAME:$IMAGE_TAG"
-          internal_image="$INTERNAL_REGISTRY/$REGISTRY_NAMESPACE/$IMAGE_NAME:$IMAGE_TAG"
+          image_tag="${IMAGE_TAG:-}"
+          if [ "${{ inputs.build }}" != "true" ]; then
+            # 跳过源码构建的联调模式：用 alpine 作为测试负载走通整条传输链路
+            image_tag="tailscale-test"
+            docker pull alpine:latest
+            docker tag alpine:latest "$IMAGE_NAME:$image_tag"
+          fi
+
+          local_image="$IMAGE_NAME:$image_tag"
+          internal_image="$INTERNAL_REGISTRY/$REGISTRY_NAMESPACE/$IMAGE_NAME:$image_tag"
           echo "Streaming $local_image -> $JUMP_HOST -> $internal_image"
 
           # docker save 输出未压缩 tar，经 gzip 压缩后走 Tailscale SSH 流式传输，
@@ -178,6 +191,6 @@ jobs:
             echo ""
             echo "- Branch: \`${{ inputs.branch }}\`"
             echo "- Image: \`$internal_image\`"
-            echo "- Tag: \`$IMAGE_TAG\`"
-            echo "- Source commit: \`$SOURCE_SHA\`"
+            echo "- Tag: \`$image_tag\`"
+            echo "- Source commit: \`${SOURCE_SHA:-test-mode}\`"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -104,7 +104,7 @@ jobs:
         shell: bash
         env:
           INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_TOKEN: ${{ secrets.GHCR_PAT }}
         run: |
           set -euo pipefail
 
